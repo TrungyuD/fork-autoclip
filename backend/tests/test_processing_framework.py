@@ -1,0 +1,541 @@
+"""
+Processing framework tests
+Uses pytest standard structure
+"""
+
+import pytest
+import tempfile
+import shutil
+from pathlib import Path
+from unittest.mock import Mock, patch, MagicMock
+import sys
+import os
+
+# Add project root directory to Python path
+project_root = Path(__file__).parent.parent.parent
+sys.path.append(str(project_root))
+
+from backend.services.config_manager import ProjectConfigManager, ProcessingStep
+from backend.services.pipeline_adapter import PipelineAdapter
+from backend.services.processing_orchestrator import ProcessingOrchestrator
+from backend.services.processing_service import ProcessingService
+from backend.services.processing_context import ProcessingContext
+from backend.services.exceptions import ServiceError, ConfigurationError, FileOperationError, ProcessingError
+
+
+class TestProjectConfigManager:
+    """Project configuration manager tests"""
+
+    @pytest.fixture
+    def temp_project_dir(self, tmp_path):
+        """Create temporary project directory"""
+        project_dir = tmp_path / "test_project"
+        project_dir.mkdir()
+        return project_dir
+
+    @pytest.fixture
+    def config_manager(self, temp_project_dir):
+        """Create configuration manager instance"""
+        return ProjectConfigManager(str(temp_project_dir))
+
+    def test_config_manager_initialization(self, config_manager):
+        """Test configuration manager initialization"""
+        assert config_manager.project_id is not None
+        assert config_manager.config_path.parent.exists()
+
+    def test_load_default_config(self, config_manager):
+        """Test loading default configuration"""
+        # Set test environment variable
+        import os
+        os.environ['DASHSCOPE_API_KEY'] = 'test_api_key'
+
+        config = config_manager.config
+        # New project configuration is empty, which is expected
+        assert isinstance(config, dict)
+
+    def test_update_processing_params(self, config_manager):
+        """Test updating processing parameters"""
+        new_params = {
+            "max_clips": 50,
+            "min_duration": 10.0,
+            "max_duration": 300.0
+        }
+
+        config_manager.update_processing_params(**new_params)
+        config = config_manager.config
+
+        for key, value in new_params.items():
+            assert config["processing_params"][key] == value
+
+    def test_update_llm_config(self, config_manager):
+        """Test updating LLM configuration"""
+        # Set test environment variable
+        import os
+        os.environ['DASHSCOPE_API_KEY'] = 'test_api_key'
+
+        llm_config = {
+            "api_key": "test_key",
+            "model_name": "gpt-4",
+            "max_retries": 3,
+            "timeout_seconds": 30
+        }
+
+        config_manager.update_llm_config(**llm_config)
+        config = config_manager.config
+
+        # Check whether configuration has been updated
+        assert "llm" in config
+
+    def test_export_config(self, config_manager):
+        """Test exporting configuration"""
+        # Set test environment variable
+        import os
+        os.environ['DASHSCOPE_API_KEY'] = 'test_api_key'
+
+        exported = config_manager.export_config()
+        # Check that exported configuration contains required fields
+        assert isinstance(exported, dict)
+
+    def test_config_validation(self, config_manager):
+        """Test configuration validation"""
+        # Set test environment variable
+        import os
+        os.environ['DASHSCOPE_API_KEY'] = 'test_api_key'
+
+        # Test configuration validation
+        validation_result = config_manager.validate_config()
+        assert isinstance(validation_result, dict)
+
+
+class TestPipelineAdapter:
+    """Pipeline adapter tests"""
+
+    @pytest.fixture
+    def temp_project_dir(self, tmp_path):
+        """Create temporary project directory"""
+        project_dir = tmp_path / "test_project"
+        project_dir.mkdir()
+        return project_dir
+
+    @pytest.fixture
+    def mock_srt_file(self, tmp_path):
+        """Create a mock SRT file"""
+        srt_file = tmp_path / "test.srt"
+        srt_content = """1
+00:00:01,000 --> 00:00:05,000
+This is the first subtitle
+
+2
+00:00:05,000 --> 00:00:10,000
+This is the second subtitle
+"""
+        srt_file.write_text(srt_content, encoding='utf-8')
+        return srt_file
+
+    @pytest.fixture
+    def adapter(self, temp_project_dir):
+        """Create adapter instance"""
+        return PipelineAdapter(str(temp_project_dir))
+
+    def test_adapter_initialization(self, adapter):
+        """Test adapter initialization"""
+        assert adapter.project_id is not None
+
+    def test_validate_pipeline_prerequisites_success(self, adapter, mock_srt_file):
+        """Test pipeline prerequisites validation success"""
+        # Set test environment variable
+        import os
+        os.environ['DASHSCOPE_API_KEY'] = 'test_api_key'
+
+        # Ensure directory structure exists
+        adapter.path_manager.ensure_directories()
+
+        # Copy SRT file to correct location
+        srt_target_path = adapter.path_manager.get_srt_path()
+        srt_target_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(mock_srt_file, srt_target_path)
+
+        errors = adapter.validate_pipeline_prerequisites()
+        assert len(errors) == 0
+
+    def test_validate_pipeline_prerequisites_missing_srt(self, adapter):
+        """Test pipeline prerequisites validation failure - missing SRT file"""
+        # Ensure directory structure exists but do not create SRT file
+        adapter.path_manager.ensure_directories()
+
+        errors = adapter.validate_pipeline_prerequisites()
+        assert len(errors) > 0
+        assert any("SRTFile" in error for error in errors)
+
+    def test_validate_pipeline_prerequisites_invalid_srt(self, adapter, tmp_path):
+        """Test pipeline prerequisites validation - SRT file exists but format is invalid"""
+        # Set test environment variable
+        import os
+        os.environ['DASHSCOPE_API_KEY'] = 'test_api_key'
+
+        # Ensure directory structure exists
+        adapter.path_manager.ensure_directories()
+
+        # Create invalid SRT file (but file exists)
+        srt_target_path = adapter.path_manager.get_srt_path()
+        srt_target_path.write_text("This is not a valid SRT format")
+
+        # validate_pipeline_prerequisites only checks whether the file exists, not format
+        # so this test should pass (no error)
+        errors = adapter.validate_pipeline_prerequisites()
+        assert len(errors) == 0  # File exists, so no error
+
+    def test_execute_step_success(self, adapter, mock_srt_file):
+        """Test step execution success"""
+        # Test adapt_step method
+        result = adapter.adapt_step("step1_outline", srt_path=mock_srt_file)
+        assert isinstance(result, dict)
+        assert "srt_path" in result or "input_srt" in result
+
+    def test_execute_step_failure(self, adapter, mock_srt_file):
+        """Test step execution failure"""
+        # Test invalid step name
+        with pytest.raises(ValueError):
+            adapter.adapt_step("invalid_step", srt_path=mock_srt_file)
+
+
+class TestProcessingOrchestrator:
+    """Processing orchestrator tests"""
+
+    @pytest.fixture
+    def temp_project_dir(self, tmp_path):
+        """Create temporary project directory"""
+        project_dir = tmp_path / "test_project"
+        project_dir.mkdir()
+        return project_dir
+
+    @pytest.fixture
+    def mock_db_session(self):
+        """Create mock database session"""
+        return Mock()
+
+    @pytest.fixture
+    def orchestrator(self, temp_project_dir, mock_db_session):
+        """Create orchestrator instance"""
+        return ProcessingOrchestrator(str(temp_project_dir), "test_task", mock_db_session)
+
+    def test_orchestrator_initialization(self, orchestrator):
+        """Test orchestrator initialization"""
+        assert orchestrator.project_id is not None
+        assert orchestrator.task_id == "test_task"
+
+    def test_get_pipeline_status(self, orchestrator):
+        """Test getting pipeline status"""
+        status = orchestrator.get_pipeline_status()
+        assert "project_id" in status
+        assert "task_id" in status
+        assert "pipeline_status" in status
+
+    def test_execute_step_success(self, orchestrator, tmp_path):
+        """Test step execution success"""
+        # Create mock SRT file
+        srt_file = tmp_path / "test.srt"
+        srt_file.write_text("1\n00:00:01,000 --> 00:00:05,000\nTest subtitle")
+
+        with patch('backend.services.processing_orchestrator.PipelineAdapter') as mock_adapter_class:
+            mock_adapter = Mock()
+            mock_adapter.execute_step.return_value = {"status": "completed"}
+            mock_adapter_class.return_value = mock_adapter
+
+            result = orchestrator.execute_step(ProcessingStep.STEP1_OUTLINE, srt_path=srt_file)
+            assert result["status"] == "completed"
+
+    def test_execute_step_failure(self, orchestrator, tmp_path):
+        """Test step execution failure"""
+        srt_file = tmp_path / "test.srt"
+        srt_file.write_text("1\n00:00:01,000 --> 00:00:05,000\nTest subtitle")
+
+        # Mock step function raises exception
+        with patch.object(orchestrator, 'step_functions') as mock_step_functions:
+            mock_step_functions.__getitem__.return_value = Mock(side_effect=Exception("ExecutionFailed"))
+
+            with pytest.raises(Exception):
+                orchestrator.execute_step(ProcessingStep.STEP1_OUTLINE, srt_path=srt_file)
+
+
+class TestProcessingService:
+    """Processing service tests"""
+
+    @pytest.fixture
+    def mock_db_session(self):
+        """Create mock database session"""
+        return Mock()
+
+    @pytest.fixture
+    def mock_task_repository(self):
+        """Create mock task repository"""
+        mock_repo = Mock()
+        mock_task = Mock()
+        mock_task.id = "test_task_001"
+        mock_repo.create.return_value = mock_task
+        return mock_repo
+
+    @pytest.fixture
+    def service(self, mock_db_session, mock_task_repository):
+        """Create service instance"""
+        service = ProcessingService(mock_db_session)
+        service.task_repo = mock_task_repository
+        return service
+
+    def test_service_initialization(self, service):
+        """Test service initialization"""
+        assert service.db is not None
+        assert service.task_repo is not None
+
+    def test_start_processing_success(self, service, tmp_path):
+        """Test starting processing successfully"""
+        srt_file = tmp_path / "test.srt"
+        srt_file.write_text("1\n00:00:01,000 --> 00:00:05,000\nTest subtitle")
+
+        with patch('backend.services.processing_service.ProcessingOrchestrator') as mock_orchestrator_class:
+            mock_orchestrator = Mock()
+            mock_orchestrator.execute_pipeline.return_value = {"success": True}
+            mock_orchestrator_class.return_value = mock_orchestrator
+
+            result = service.start_processing("test_project", srt_file)
+            assert result["success"] is True
+            assert "task_id" in result
+
+    def test_start_processing_failure(self, service, tmp_path):
+        """Test starting processing failure"""
+        srt_file = tmp_path / "test.srt"
+        srt_file.write_text("1\n00:00:01,000 --> 00:00:05,000\nTest subtitle")
+
+        with patch('backend.services.processing_service.ProcessingOrchestrator') as mock_orchestrator_class:
+            mock_orchestrator = Mock()
+            mock_orchestrator.execute_pipeline.side_effect = ServiceError("Processing failed")
+            mock_orchestrator_class.return_value = mock_orchestrator
+
+            with pytest.raises(ServiceError):
+                service.start_processing("test_project", srt_file)
+
+    def test_execute_single_step_success(self, service, tmp_path):
+        """Test executing a single step successfully"""
+        srt_file = tmp_path / "test.srt"
+        srt_file.write_text("1\n00:00:01,000 --> 00:00:05,000\nTest subtitle")
+
+        with patch('backend.services.processing_service.ProcessingOrchestrator') as mock_orchestrator_class:
+            mock_orchestrator = Mock()
+            mock_orchestrator.execute_step.return_value = {"success": True}
+            mock_orchestrator_class.return_value = mock_orchestrator
+
+            result = service.execute_single_step("test_project", ProcessingStep.STEP1_OUTLINE, srt_file)
+            assert result["success"] is True
+            assert "step" in result
+
+    def test_get_processing_status(self, service):
+        """Test getting processing status"""
+        with patch('backend.services.processing_service.ProcessingOrchestrator') as mock_orchestrator_class:
+            mock_orchestrator = Mock()
+            mock_orchestrator.get_pipeline_status.return_value = {"pipeline_status": {"step1_outline": {"completed": True}}}
+            mock_orchestrator_class.return_value = mock_orchestrator
+
+            status = service.get_processing_status("test_project", "test_task")
+            assert "pipeline_status" in status
+
+
+class TestProcessingContext:
+    """Processing context tests"""
+
+    @pytest.fixture
+    def mock_db_session(self):
+        """Create mock database session"""
+        return Mock()
+
+    @pytest.fixture
+    def context(self, mock_db_session):
+        """Create context instance"""
+        return ProcessingContext("test_project", "test_task", mock_db_session)
+
+    def test_context_initialization(self, context):
+        """Test context initialization"""
+        assert context.project_id == "test_project"
+        assert context.task_id == "test_task"
+        assert context.is_initialized is False
+        assert context.is_completed is False
+
+    def test_context_validation(self, context):
+        """Test context validation"""
+        # Test valid context
+        assert context.is_valid_for_execution() is False  # Not initialized
+
+        context.mark_initialized()
+        assert context.is_valid_for_execution() is True
+
+    def test_context_with_invalid_project_id(self, mock_db_session):
+        """Test invalid project ID"""
+        with pytest.raises(ValueError):
+            ProcessingContext("", "test_task", mock_db_session)
+
+    def test_context_with_invalid_task_id(self, mock_db_session):
+        """Test invalid task ID"""
+        with pytest.raises(ValueError):
+            ProcessingContext("test_project", "", mock_db_session)
+
+    def test_set_srt_path(self, context, tmp_path):
+        """Test setting SRT path"""
+        srt_file = tmp_path / "test.srt"
+        srt_file.write_text("TestContent")
+
+        context.set_srt_path(srt_file)
+        assert context.srt_path == srt_file
+
+    def test_set_srt_path_nonexistent(self, context):
+        """Test setting a non-existent SRT path"""
+        with pytest.raises(FileNotFoundError):
+            context.set_srt_path(Path("nonexistent.srt"))
+
+    def test_context_state_management(self, context):
+        """Test context state management"""
+        # Initial state
+        assert context.is_initialized is False
+        assert context.is_completed is False
+        assert context.error_message is None
+
+        # Initialize
+        context.mark_initialized()
+        assert context.is_initialized is True
+        assert context.is_valid_for_execution() is True
+
+        # Set error
+        context.set_error("TestError")
+        assert context.error_message == "TestError"
+        assert context.is_valid_for_execution() is False
+
+        # Complete
+        context.mark_completed()
+        assert context.is_completed is True
+        assert context.is_valid_for_execution() is False
+
+    def test_context_summary(self, context):
+        """Test context summary"""
+        context.mark_initialized()
+        context.set_debug_mode(True)
+
+        summary = context.get_context_summary()
+        assert "project_id" in summary
+        assert "task_id" in summary
+        assert "debug_mode" in summary
+        assert "is_initialized" in summary
+
+    def test_context_clone(self, context, tmp_path):
+        """Test context clone"""
+        srt_file = tmp_path / "test.srt"
+        srt_file.write_text("TestContent")
+        context.set_srt_path(srt_file)
+        context.set_debug_mode(True)
+        context.mark_initialized()
+
+        cloned = context.clone()
+        assert cloned.project_id == context.project_id
+        assert cloned.task_id == context.task_id
+        assert cloned.srt_path == context.srt_path
+        assert cloned.debug_mode == context.debug_mode
+        assert cloned.is_initialized == context.is_initialized
+
+
+class TestErrorScenarios:
+    """Error scenario tests"""
+
+    def test_configuration_error(self):
+        """Test configuration error"""
+        error = ConfigurationError("ConfigurationInvalid", details={"field": "api_key"})
+        assert error.error_code.value == "CONFIG_INVALID"
+        assert "api_key" in error.details["field"]
+
+    def test_file_operation_error(self):
+        """Test file operation error"""
+        error = FileOperationError("FileNotFound", file_path="/invalid/path")
+        assert error.error_code.value == "FILE_NOT_FOUND"
+        assert error.details["file_path"] == "/invalid/path"
+
+    def test_processing_error(self):
+        """Test processing error"""
+        error = ProcessingError("StepExecutionFailed", step_name="step1_outline")
+        assert error.error_code.value == "PROCESSING_FAILED"
+        assert error.details["step_name"] == "step1_outline"
+
+    def test_error_to_dict(self):
+        """Test converting error to dictionary"""
+        error = ServiceError("TestError", details={"key": "value"})
+        error_dict = error.to_dict()
+        assert "error_code" in error_dict
+        assert "message" in error_dict
+        assert "details" in error_dict
+
+
+@pytest.fixture(scope="session")
+def test_data_dir(tmp_path_factory):
+    """Create test data directory"""
+    return tmp_path_factory.mktemp("test_data")
+
+
+@pytest.fixture
+def sample_srt_file(test_data_dir):
+    """Create a sample SRT file"""
+    srt_file = test_data_dir / "sample.srt"
+    srt_content = """1
+00:00:01,000 --> 00:00:05,000
+This is the first subtitle segment
+
+2
+00:00:05,000 --> 00:00:10,000
+This is the second subtitle segment
+
+3
+00:00:10,000 --> 00:00:15,000
+This is the third subtitle segment
+"""
+    srt_file.write_text(srt_content, encoding='utf-8')
+    return srt_file
+
+
+def test_integration_basic_flow(test_data_dir, sample_srt_file):
+    """Test basic flow integration"""
+    # Set test environment variable
+    import os
+    os.environ['DASHSCOPE_API_KEY'] = 'test_api_key'
+
+    # Create project directory
+    project_dir = test_data_dir / "integration_project"
+    project_dir.mkdir()
+
+    # Test configuration manager
+    config_manager = ProjectConfigManager(str(project_dir))
+    config = config_manager.config
+    assert isinstance(config, dict)
+
+    # Test pipeline adapter
+    adapter = PipelineAdapter(str(project_dir))
+    # Copy SRT file to project directory
+    project_raw_dir = project_dir / "raw"
+    project_raw_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy(sample_srt_file, project_raw_dir / "transcript.srt")
+
+    # Validate prerequisites
+    errors = adapter.validate_pipeline_prerequisites()
+    assert len(errors) == 0
+
+
+def test_error_handling_scenarios():
+    """Test error handling scenarios"""
+    # Test configuration error
+    with pytest.raises(ConfigurationError):
+        raise ConfigurationError("ConfigurationError")
+
+    # Test file operation error
+    with pytest.raises(FileOperationError):
+        raise FileOperationError("FileNotFound", file_path="/invalid/path")
+
+    # Test processing error
+    with pytest.raises(ProcessingError):
+        raise ProcessingError("Processing failed", step_name="step1")
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

@@ -1,0 +1,598 @@
+"""
+Enhanced Progress Service
+Integrates the existing progress system and provides improved error handling and status management
+"""
+
+import time
+import json
+import logging
+import asyncio
+from typing import Dict, Any, Optional, List, Callable
+from datetime import datetime, timedelta
+from dataclasses import dataclass, asdict
+from enum import Enum
+import redis
+from sqlalchemy.orm import Session
+
+from ..core.database import SessionLocal
+from ..models.project import Project, ProjectStatus
+from ..models.task import Task, TaskStatus
+from ..utils.error_handler import AutoClipsException, ErrorCategory
+
+logger = logging.getLogger(__name__)
+
+
+class ProgressStage(Enum):
+    """Progress stage enum"""
+    INGEST = "INGEST"          # Download / preparation
+    SUBTITLE = "SUBTITLE"      # Subtitle / alignment
+    ANALYZE = "ANALYZE"        # Semantic analysis / outline
+    HIGHLIGHT = "HIGHLIGHT"    # Segment location / scoring
+    EXPORT = "EXPORT"          # Export / packaging
+    DONE = "DONE"              # Verification / archiving
+    ERROR = "ERROR"            # Error status
+
+
+class ProgressStatus(Enum):
+    """Progress status enum"""
+    PENDING = "PENDING"        # Pending
+    RUNNING = "RUNNING"        # Running
+    COMPLETED = "COMPLETED"    # Completed
+    FAILED = "FAILED"          # Failed
+    CANCELLED = "CANCELLED"    # Cancelled
+
+
+@dataclass
+class ProgressInfo:
+    """Progress information data structure"""
+    project_id: str
+    task_id: Optional[str] = None
+    stage: ProgressStage = ProgressStage.INGEST
+    status: ProgressStatus = ProgressStatus.PENDING
+    progress: int = 0  # 0-100
+    message: str = ""
+    error_message: Optional[str] = None
+    start_time: Optional[datetime] = None
+    end_time: Optional[datetime] = None
+    estimated_remaining: Optional[int] = None  # Estimated remaining time (seconds)
+    metadata: Optional[Dict[str, Any]] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Convert to dictionary format"""
+        data = asdict(self)
+        # Convert enums to strings
+        data['stage'] = self.stage.value
+        data['status'] = self.status.value
+        # Convert timestamps
+        if self.start_time:
+            data['start_time'] = self.start_time.isoformat()
+        if self.end_time:
+            data['end_time'] = self.end_time.isoformat()
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> 'ProgressInfo':
+        """Create instance from dictionary"""
+        # Convert strings to enums
+        if 'stage' in data and isinstance(data['stage'], str):
+            data['stage'] = ProgressStage(data['stage'])
+        if 'status' in data and isinstance(data['status'], str):
+            data['status'] = ProgressStatus(data['status'])
+        # Convert timestamps
+        if 'start_time' in data and isinstance(data['start_time'], str):
+            data['start_time'] = datetime.fromisoformat(data['start_time'])
+        if 'end_time' in data and isinstance(data['end_time'], str):
+            data['end_time'] = datetime.fromisoformat(data['end_time'])
+        return cls(**data)
+
+
+class EnhancedProgressService:
+    """Enhanced progress service"""
+
+    # Stage weight definitions
+    STAGE_WEIGHTS = {
+        ProgressStage.INGEST: 10,
+        ProgressStage.SUBTITLE: 15,
+        ProgressStage.ANALYZE: 20,
+        ProgressStage.HIGHLIGHT: 25,
+        ProgressStage.EXPORT: 20,
+        ProgressStage.DONE: 10,
+    }
+
+    # Stage order
+    STAGE_ORDER = [
+        ProgressStage.INGEST,
+        ProgressStage.SUBTITLE,
+        ProgressStage.ANALYZE,
+        ProgressStage.HIGHLIGHT,
+        ProgressStage.EXPORT,
+        ProgressStage.DONE,
+    ]
+
+    def __init__(self):
+        self.redis_client = None
+        self._init_redis()
+        self.progress_cache: Dict[str, ProgressInfo] = {}
+        self.progress_callbacks: List[Callable[[ProgressInfo], None]] = []
+
+    def _init_redis(self):
+        """Initialize Redis connection"""
+        try:
+            self.redis_client = redis.Redis.from_url(
+                "redis://127.0.0.1:6379/0",
+                decode_responses=True,
+                socket_timeout=5,
+                socket_connect_timeout=5
+            )
+            # Test connection
+            self.redis_client.ping()
+            logger.info("Redis connection succeeded")
+        except Exception as e:
+            logger.warning(f"Redis connection failed, falling back to in-memory cache: {e}")
+            self.redis_client = None
+
+    def _get_redis_key(self, project_id: str) -> str:
+        """Get Redis key name"""
+        return f"progress:{project_id}"
+
+    def _calculate_progress(self, stage: ProgressStage, sub_progress: float = 0.0) -> int:
+        """Calculate total progress percentage"""
+        # Accumulate the weight of all preceding stages
+        total_weight = 0
+        current_stage_weight = 0
+
+        for s in self.STAGE_ORDER:
+            if s == stage:
+                current_stage_weight = self.STAGE_WEIGHTS.get(s, 0)
+                break
+            total_weight += self.STAGE_WEIGHTS.get(s, 0)
+
+        # Calculate progress for the current stage
+        if stage == ProgressStage.DONE:
+            return 100
+        elif stage == ProgressStage.ERROR:
+            return total_weight  # Hold current progress on error
+
+        # Add sub-progress of the current stage
+        current_progress = int(current_stage_weight * sub_progress / 100.0)
+        total_progress = total_weight + current_progress
+
+        return min(99, total_progress)
+
+    def _estimate_remaining_time(self, progress_info: ProgressInfo) -> Optional[int]:
+        """Estimate remaining time"""
+        if not progress_info.start_time or progress_info.progress <= 0:
+            return None
+
+        elapsed = (datetime.utcnow() - progress_info.start_time).total_seconds()
+        if elapsed <= 0:
+            return None
+
+        # Estimate total time based on current progress
+        estimated_total = elapsed * 100 / progress_info.progress
+        remaining = estimated_total - elapsed
+
+        return max(0, int(remaining))
+
+    def start_progress(self, project_id: str, task_id: Optional[str] = None,
+                       initial_message: str = "Starting processing") -> ProgressInfo:
+        """Start progress tracking"""
+        try:
+            progress_info = ProgressInfo(
+                project_id=project_id,
+                task_id=task_id,
+                stage=ProgressStage.INGEST,
+                status=ProgressStatus.RUNNING,
+                progress=0,
+                message=initial_message,
+                start_time=datetime.utcnow()
+            )
+
+            # Save to cache
+            self.progress_cache[project_id] = progress_info
+
+            # Save to Redis
+            if self.redis_client:
+                try:
+                    self.redis_client.setex(
+                        self._get_redis_key(project_id),
+                        3600,  # Expires in 1 hour
+                        json.dumps(progress_info.to_dict())
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to save progress to Redis: {e}")
+
+            # Update database
+            self._update_database_progress(progress_info)
+
+            # Trigger callbacks
+            self._trigger_callbacks(progress_info)
+
+            logger.info(f"Started progress tracking for project {project_id}")
+            return progress_info
+
+        except Exception as e:
+            logger.error(f"Failed to start progress tracking: {e}")
+            raise AutoClipsException(
+                message="Failed to start progress tracking",
+                category=ErrorCategory.SYSTEM,
+                original_exception=e
+            )
+
+    def update_progress(self, project_id: str, stage: ProgressStage,
+                        message: str = "", sub_progress: float = 0.0,
+                        metadata: Optional[Dict[str, Any]] = None) -> ProgressInfo:
+        """Update progress"""
+        try:
+            # Get current progress info
+            progress_info = self.get_progress(project_id)
+            if not progress_info:
+                logger.warning(f"Progress info for project {project_id} does not exist, creating new entry")
+                progress_info = self.start_progress(project_id, message=message)
+
+            # Update progress info
+            progress_info.stage = stage
+            progress_info.message = message
+            progress_info.progress = self._calculate_progress(stage, sub_progress)
+            progress_info.estimated_remaining = self._estimate_remaining_time(progress_info)
+
+            if metadata:
+                if progress_info.metadata:
+                    progress_info.metadata.update(metadata)
+                else:
+                    progress_info.metadata = metadata
+
+            # Save to cache
+            self.progress_cache[project_id] = progress_info
+
+            # Save to Redis
+            if self.redis_client:
+                try:
+                    self.redis_client.setex(
+                        self._get_redis_key(project_id),
+                        3600,
+                        json.dumps(progress_info.to_dict())
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to update Redis progress: {e}")
+
+            # Update database
+            self._update_database_progress(progress_info)
+
+            # Trigger callbacks
+            self._trigger_callbacks(progress_info)
+
+            logger.info(f"Project {project_id} progress updated: {progress_info.progress}% - {stage.value}")
+            return progress_info
+
+        except Exception as e:
+            logger.error(f"Failed to update progress: {e}")
+            raise AutoClipsException(
+                message="Failed to update progress",
+                category=ErrorCategory.SYSTEM,
+                original_exception=e
+            )
+
+    def complete_progress(self, project_id: str, message: str = "Processing Complete") -> ProgressInfo:
+        """Mark progress as completed"""
+        try:
+            progress_info = self.get_progress(project_id)
+            if not progress_info:
+                logger.warning(f"Progress info for project {project_id} does not exist")
+                return None
+
+            # Update to completed status
+            progress_info.stage = ProgressStage.DONE
+            progress_info.status = ProgressStatus.COMPLETED
+            progress_info.progress = 100
+            progress_info.message = message
+            progress_info.end_time = datetime.utcnow()
+            progress_info.estimated_remaining = 0
+
+            # Save to cache
+            self.progress_cache[project_id] = progress_info
+
+            # Save to Redis
+            if self.redis_client:
+                try:
+                    self.redis_client.setex(
+                        self._get_redis_key(project_id),
+                        3600,
+                        json.dumps(progress_info.to_dict())
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to save completed status to Redis: {e}")
+
+            # Update database
+            self._update_database_progress(progress_info)
+
+            # Trigger callbacks
+            self._trigger_callbacks(progress_info)
+
+            logger.info(f"Project {project_id} processing complete")
+            return progress_info
+
+        except Exception as e:
+            logger.error(f"Failed to complete progress: {e}")
+            raise AutoClipsException(
+                message="Failed to complete progress",
+                category=ErrorCategory.SYSTEM,
+                original_exception=e
+            )
+
+    def fail_progress(self, project_id: str, error_message: str) -> ProgressInfo:
+        """Mark progress as failed"""
+        try:
+            progress_info = self.get_progress(project_id)
+            if not progress_info:
+                logger.warning(f"Progress info for project {project_id} does not exist")
+                return None
+
+            # Update to failed status
+            progress_info.stage = ProgressStage.ERROR
+            progress_info.status = ProgressStatus.FAILED
+            progress_info.error_message = error_message
+            progress_info.end_time = datetime.utcnow()
+            progress_info.estimated_remaining = 0
+
+            # Save to cache
+            self.progress_cache[project_id] = progress_info
+
+            # Save to Redis
+            if self.redis_client:
+                try:
+                    self.redis_client.setex(
+                        self._get_redis_key(project_id),
+                        3600,
+                        json.dumps(progress_info.to_dict())
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to save failed status to Redis: {e}")
+
+            # Update database
+            self._update_database_progress(progress_info)
+
+            # Trigger callbacks
+            self._trigger_callbacks(progress_info)
+
+            logger.error(f"Project {project_id} processing failed: {error_message}")
+            return progress_info
+
+        except Exception as e:
+            logger.error(f"Failed to mark progress as failed: {e}")
+            raise AutoClipsException(
+                message="Failed to mark progress as failed",
+                category=ErrorCategory.SYSTEM,
+                original_exception=e
+            )
+
+    def get_progress(self, project_id: str) -> Optional[ProgressInfo]:
+        """Get progress info"""
+        try:
+            # First check cache
+            if project_id in self.progress_cache:
+                return self.progress_cache[project_id]
+
+            # Then check Redis
+            if self.redis_client:
+                try:
+                    redis_data = self.redis_client.get(self._get_redis_key(project_id))
+                    if redis_data:
+                        data = json.loads(redis_data)
+                        progress_info = ProgressInfo.from_dict(data)
+                        self.progress_cache[project_id] = progress_info
+                        return progress_info
+                except Exception as e:
+                    logger.warning(f"Failed to get progress from Redis: {e}")
+
+            # Finally check database
+            db = SessionLocal()
+            try:
+                project = db.query(Project).filter(Project.id == project_id).first()
+                if project:
+                    # Create ProgressInfo based on project status
+                    stage = self._map_project_status_to_stage(project.status)
+                    status = self._map_project_status_to_progress_status(project.status)
+
+                    progress_info = ProgressInfo(
+                        project_id=project_id,
+                        stage=stage,
+                        status=status,
+                        progress=self._calculate_progress(stage),
+                        message=f"Project status: {project.status}",
+                        start_time=project.created_at,
+                        end_time=project.updated_at if status == ProgressStatus.COMPLETED else None
+                    )
+
+                    self.progress_cache[project_id] = progress_info
+                    return progress_info
+            finally:
+                db.close()
+
+            return None
+
+        except Exception as e:
+            logger.error(f"Failed to get progress info: {e}")
+            return None
+
+    def _map_project_status_to_stage(self, project_status: str) -> ProgressStage:
+        """Map project status to progress stage"""
+        status_mapping = {
+            ProjectStatus.PENDING: ProgressStage.INGEST,
+            ProjectStatus.PROCESSING: ProgressStage.ANALYZE,
+            ProjectStatus.COMPLETED: ProgressStage.DONE,
+            ProjectStatus.FAILED: ProgressStage.ERROR,
+        }
+        return status_mapping.get(project_status, ProgressStage.INGEST)
+
+    def _map_project_status_to_progress_status(self, project_status: str) -> ProgressStatus:
+        """Map project status to progress status"""
+        status_mapping = {
+            ProjectStatus.PENDING: ProgressStatus.PENDING,
+            ProjectStatus.PROCESSING: ProgressStatus.RUNNING,
+            ProjectStatus.COMPLETED: ProgressStatus.COMPLETED,
+            ProjectStatus.FAILED: ProgressStatus.FAILED,
+        }
+        return status_mapping.get(project_status, ProgressStatus.PENDING)
+
+    def _update_database_progress(self, progress_info: ProgressInfo):
+        """Update progress info in the database"""
+        try:
+            db = SessionLocal()
+            try:
+                # Update project status
+                project = db.query(Project).filter(Project.id == progress_info.project_id).first()
+                if project:
+                    if progress_info.status == ProgressStatus.COMPLETED:
+                        project.status = ProjectStatus.COMPLETED
+                    elif progress_info.status == ProgressStatus.FAILED:
+                        project.status = ProjectStatus.FAILED
+                    elif progress_info.status == ProgressStatus.RUNNING:
+                        project.status = ProjectStatus.PROCESSING
+
+                    project.updated_at = datetime.utcnow()
+                    db.commit()
+
+                # Update task status
+                if progress_info.task_id:
+                    task = db.query(Task).filter(Task.id == progress_info.task_id).first()
+                    if task:
+                        task.progress = progress_info.progress
+                        task.current_step = progress_info.stage.value
+                        task.updated_at = datetime.utcnow()
+
+                        if progress_info.status == ProgressStatus.COMPLETED:
+                            task.status = TaskStatus.COMPLETED
+                        elif progress_info.status == ProgressStatus.FAILED:
+                            task.status = TaskStatus.FAILED
+                            task.error_message = progress_info.error_message
+
+                        db.commit()
+
+            finally:
+                db.close()
+
+        except Exception as e:
+            logger.error(f"Failed to update database progress: {e}")
+
+    def add_progress_callback(self, callback: Callable[[ProgressInfo], None]):
+        """Add a progress callback function"""
+        self.progress_callbacks.append(callback)
+
+    def remove_progress_callback(self, callback: Callable[[ProgressInfo], None]):
+        """Remove a progress callback function"""
+        if callback in self.progress_callbacks:
+            self.progress_callbacks.remove(callback)
+
+    def _trigger_callbacks(self, progress_info: ProgressInfo):
+        """Trigger progress callbacks"""
+        for callback in self.progress_callbacks:
+            try:
+                callback(progress_info)
+            except Exception as e:
+                logger.error(f"Progress callback execution failed: {e}")
+
+    def cleanup_old_progress(self, max_age_hours: int = 24):
+        """Clean up old progress records"""
+        try:
+            cutoff_time = datetime.utcnow() - timedelta(hours=max_age_hours)
+            cleaned_count = 0
+
+            # Clean up cache
+            for project_id, progress_info in list(self.progress_cache.items()):
+                if progress_info.end_time and progress_info.end_time < cutoff_time:
+                    del self.progress_cache[project_id]
+                    cleaned_count += 1
+
+            # Clean up Redis
+            if self.redis_client:
+                try:
+                    # Get all progress keys
+                    keys = self.redis_client.keys("progress:*")
+                    for key in keys:
+                        try:
+                            data = self.redis_client.get(key)
+                            if data:
+                                progress_data = json.loads(data)
+                                if 'end_time' in progress_data:
+                                    end_time = datetime.fromisoformat(progress_data['end_time'])
+                                    if end_time < cutoff_time:
+                                        self.redis_client.delete(key)
+                                        cleaned_count += 1
+                        except Exception as e:
+                            logger.warning(f"Failed to clean up Redis key {key}: {e}")
+                except Exception as e:
+                    logger.warning(f"Failed to clean up Redis progress: {e}")
+
+            logger.info(f"Cleaned up {cleaned_count} old progress records")
+
+        except Exception as e:
+            logger.error(f"Failed to clean up old progress: {e}")
+
+    def get_all_active_progress(self) -> List[ProgressInfo]:
+        """Get all active progress info"""
+        try:
+            active_progress = []
+
+            # Get from cache
+            for progress_info in self.progress_cache.values():
+                if progress_info.status in [ProgressStatus.PENDING, ProgressStatus.RUNNING]:
+                    active_progress.append(progress_info)
+
+            # Get from Redis
+            if self.redis_client:
+                try:
+                    keys = self.redis_client.keys("progress:*")
+                    for key in keys:
+                        try:
+                            data = self.redis_client.get(key)
+                            if data:
+                                progress_data = json.loads(data)
+                                progress_info = ProgressInfo.from_dict(progress_data)
+                                if progress_info.status in [ProgressStatus.PENDING, ProgressStatus.RUNNING]:
+                                    # Avoid duplicates
+                                    if not any(p.project_id == progress_info.project_id for p in active_progress):
+                                        active_progress.append(progress_info)
+                        except Exception as e:
+                            logger.warning(f"Failed to parse Redis progress data: {e}")
+                except Exception as e:
+                    logger.warning(f"Failed to get Redis progress: {e}")
+
+            return active_progress
+
+        except Exception as e:
+            logger.error(f"Failed to get active progress: {e}")
+            return []
+
+
+# Global progress service instance
+progress_service = EnhancedProgressService()
+
+
+# Convenience functions
+def start_progress(project_id: str, task_id: Optional[str] = None,
+                   initial_message: str = "Starting processing") -> ProgressInfo:
+    """Start progress tracking"""
+    return progress_service.start_progress(project_id, task_id, initial_message)
+
+
+def update_progress(project_id: str, stage: ProgressStage,
+                    message: str = "", sub_progress: float = 0.0,
+                    metadata: Optional[Dict[str, Any]] = None) -> ProgressInfo:
+    """Update progress"""
+    return progress_service.update_progress(project_id, stage, message, sub_progress, metadata)
+
+
+def complete_progress(project_id: str, message: str = "Processing Complete") -> ProgressInfo:
+    """Mark progress as completed"""
+    return progress_service.complete_progress(project_id, message)
+
+
+def fail_progress(project_id: str, error_message: str) -> ProgressInfo:
+    """Mark progress as failed"""
+    return progress_service.fail_progress(project_id, error_message)
+
+
+def get_progress(project_id: str) -> Optional[ProgressInfo]:
+    """Get progress info"""
+    return progress_service.get_progress(project_id)

@@ -1,0 +1,298 @@
+"""
+Collection Repository
+Provides collection-related data access operations
+"""
+
+from typing import List, Optional, Dict, Any
+from sqlalchemy.orm import Session
+from sqlalchemy import desc, asc, func
+from pathlib import Path
+from .base import BaseRepository
+from ..models.collection import Collection, CollectionStatus
+
+class CollectionRepository(BaseRepository[Collection]):
+    """Collection repository class"""
+
+    def __init__(self, db: Session):
+        super().__init__(Collection, db)
+
+    def get_by_project(self, project_id: str) -> List[Collection]:
+        """
+        Get all collections for a project
+
+        Args:
+            project_id: Project ID
+
+        Returns:
+            List of collections
+        """
+        return self.find_by(project_id=project_id)
+
+    def get_by_status(self, status: CollectionStatus) -> List[Collection]:
+        """
+        Get collection list by status
+
+        Args:
+            status: Collection status
+
+        Returns:
+            List of collections
+        """
+        return self.find_by(status=status)
+
+    def get_by_project_and_status(self, project_id: str, status: CollectionStatus) -> List[Collection]:
+        """
+        Get collection list by project and status
+
+        Args:
+            project_id: Project ID
+            status: Collection status
+
+        Returns:
+            List of collections
+        """
+        return self.find_by(project_id=project_id, status=status)
+
+    def get_by_theme(self, project_id: str, theme: str) -> List[Collection]:
+        """
+        Get collection list by theme
+
+        Args:
+            project_id: Project ID
+            theme: Theme
+
+        Returns:
+            List of collections
+        """
+        return self.find_by(project_id=project_id, theme=theme)
+
+    def get_completed_collections(self, project_id: str) -> List[Collection]:
+        """
+        Get completed collections
+
+        Args:
+            project_id: Project ID
+
+        Returns:
+            List of completed collections
+        """
+        return self.find_by(project_id=project_id, status=CollectionStatus.COMPLETED)
+
+    def search_collections(self, project_id: str, keyword: str) -> List[Collection]:
+        """
+        Search collections
+
+        Args:
+            project_id: Project ID
+            keyword: Search keyword
+
+        Returns:
+            List of matching collections
+        """
+        return self.db.query(self.model).filter(
+            self.model.project_id == project_id,
+            (self.model.name.contains(keyword) |
+             self.model.description.contains(keyword) |
+             self.model.theme.contains(keyword))
+        ).all()
+
+    def get_collections_by_clips_count(self, project_id: str, min_clips: int = 1) -> List[Collection]:
+        """
+        Get collections by clip count
+
+        Args:
+            project_id: Project ID
+            min_clips: Minimum clip count
+
+        Returns:
+            List of collections
+        """
+        return self.db.query(self.model).filter(
+            self.model.project_id == project_id,
+            self.model.clips_count >= min_clips
+        ).order_by(desc(self.model.clips_count)).all()
+
+    def create_collection(self, collection_data: Dict[str, Any]) -> Collection:
+        """Create collection record (separated storage pattern)"""
+        from ..services.storage_service import StorageService
+        import uuid
+
+        # Generate collection ID (if not provided)
+        if "id" not in collection_data:
+            collection_data["id"] = str(uuid.uuid4())
+
+        # 1. Save collection file to file system
+        storage_service = StorageService(collection_data["project_id"])
+        export_path = storage_service.save_collection_file(collection_data, collection_data["id"])
+
+        # 2. Save full data to file system
+        metadata_path = storage_service.save_metadata(collection_data, f"collection_{collection_data['id']}")
+
+        # 3. Save metadata to database (store path reference only)
+        collection = Collection(
+            id=collection_data["id"],
+            project_id=collection_data["project_id"],
+            name=collection_data["name"],
+            description=collection_data.get("description"),
+            theme=collection_data.get("theme"),
+            tags=collection_data.get("tags"),
+            total_duration=collection_data.get("total_duration"),
+            clips_count=collection_data.get("clips_count", 0),
+            export_path=export_path,  # store path reference only
+            collection_metadata={
+                'metadata_file': metadata_path,  # full data file path
+                'clip_ids': collection_data.get('clip_ids', []),
+                'collection_type': collection_data.get('collection_type', 'ai_recommended'),
+                'collection_id': collection_data["id"],
+                'created_at': collection_data.get("created_at")
+            }
+        )
+
+        self.db.add(collection)
+        self.db.commit()
+        return collection
+
+    def get_collection_file(self, collection_id: str) -> Optional[Path]:
+        """Get collection file path"""
+        collection = self.get_by_id(collection_id)
+        if collection and collection.export_path:
+            return Path(collection.export_path)
+        return None
+
+    def get_collection_content(self, collection_id: str) -> Optional[Dict[str, Any]]:
+        """Get full collection content"""
+        collection = self.get_by_id(collection_id)
+        if not collection:
+            return None
+
+        # Get full data from file system
+        if collection.collection_metadata and 'metadata_file' in collection.collection_metadata:
+            from ..services.storage_service import StorageService
+            storage_service = StorageService(collection.project_id)
+            return storage_service.get_file_content(collection.collection_metadata['metadata_file'])
+
+        return None
+
+    def get_collections_by_duration_range(self, project_id: str, min_duration: int, max_duration: int) -> List[Collection]:
+        """
+        Get collections by duration range
+
+        Args:
+            project_id: Project ID
+            min_duration: Minimum duration (seconds)
+            max_duration: Maximum duration (seconds)
+
+        Returns:
+            List of collections
+        """
+        return self.db.query(self.model).filter(
+            self.model.project_id == project_id,
+            self.model.total_duration >= min_duration,
+            self.model.total_duration <= max_duration
+        ).order_by(asc(self.model.total_duration)).all()
+
+    def get_collections_statistics(self, project_id: str) -> dict:
+        """
+        Get collection statistics
+
+        Args:
+            project_id: Project ID
+
+        Returns:
+            Statistics dictionary
+        """
+        total_collections = self.db.query(self.model).filter(
+            self.model.project_id == project_id
+        ).count()
+
+        completed_collections = self.db.query(self.model).filter(
+            self.model.project_id == project_id,
+            self.model.status == CollectionStatus.COMPLETED
+        ).count()
+
+        avg_clips_count = self.db.query(func.avg(self.model.clips_count)).filter(
+            self.model.project_id == project_id
+        ).scalar()
+
+        total_duration = self.db.query(func.sum(self.model.total_duration)).filter(
+            self.model.project_id == project_id
+        ).scalar()
+
+        return {
+            "total": total_collections,
+            "completed": completed_collections,
+            "avg_clips_count": float(avg_clips_count) if avg_clips_count else 0.0,
+            "total_duration": int(total_duration) if total_duration else 0,
+            "completion_rate": (completed_collections / total_collections * 100) if total_collections > 0 else 0
+        }
+
+    def update_collection_status(self, collection_id: str, status: CollectionStatus) -> Optional[Collection]:
+        """
+        Update collection status
+
+        Args:
+            collection_id: Collection ID
+            status: New status
+
+        Returns:
+            Updated collection instance or None
+        """
+        return self.update(collection_id, status=status)
+
+    def update_collection_clips_count(self, collection_id: str, clips_count: int) -> Optional[Collection]:
+        """
+        Update collection clip count
+
+        Args:
+            collection_id: Collection ID
+            clips_count: Clip count
+
+        Returns:
+            Updated collection instance or None
+        """
+        return self.update(collection_id, clips_count=clips_count)
+
+    def update_collection_duration(self, collection_id: str, total_duration: int) -> Optional[Collection]:
+        """
+        Update collection total duration
+
+        Args:
+            collection_id: Collection ID
+            total_duration: Total duration (seconds)
+
+        Returns:
+            Updated collection instance or None
+        """
+        return self.update(collection_id, total_duration=total_duration)
+
+    def get_collections_with_clips(self, project_id: str) -> List[Collection]:
+        """
+        Get collection details including clips
+
+        Args:
+            project_id: Project ID
+
+        Returns:
+            List of collections
+        """
+        return self.db.query(self.model).filter(
+            self.model.project_id == project_id
+        ).all()
+
+    def get_collection_by_theme_and_size(self, project_id: str, theme: str, target_size: int = 5) -> Optional[Collection]:
+        """
+        Get a collection by theme and target size
+
+        Args:
+            project_id: Project ID
+            theme: Theme
+            target_size: Target size
+
+        Returns:
+            Collection instance or None
+        """
+        return self.db.query(self.model).filter(
+            self.model.project_id == project_id,
+            self.model.theme == theme,
+            self.model.clips_count == target_size
+        ).first()

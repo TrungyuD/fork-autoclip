@@ -1,0 +1,72 @@
+"""
+Base model definitions
+Contains base classes and mixins for all models
+"""
+
+import uuid
+from datetime import datetime, timezone
+from sqlalchemy import Column, String, DateTime, MetaData
+from sqlalchemy.orm import declarative_base
+from sqlalchemy.dialects.postgresql import UUID
+
+# Create MetaData instance, ensures tables are not defined multiple times
+metadata = MetaData()
+
+# Create base class
+Base = declarative_base(metadata=metadata)
+
+def get_utc_now():
+    """Get current UTC time"""
+    return datetime.now(timezone.utc)
+
+class TimestampMixin:
+    """Timestamp mixin, adds created and updated time to models"""
+
+    created_at = Column(
+        DateTime(timezone=True),
+        default=get_utc_now,
+        nullable=False,
+        comment="Created at"
+    )
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=get_utc_now,
+        onupdate=get_utc_now,
+        nullable=False,
+        comment="Updated at"
+    )
+
+def generate_uuid():
+    """Generate UUID string"""
+    return str(uuid.uuid4())
+
+class BaseModel(Base, TimestampMixin):
+    """Base model class with common fields"""
+
+    __abstract__ = True
+
+    id = Column(
+        String(36),
+        primary_key=True,
+        default=generate_uuid,
+        index=True,
+        comment="Primary key ID"
+    )
+
+    def __repr__(self):
+        """String representation of model"""
+        return f"<{self.__class__.__name__}(id={self.id})>"
+
+    def to_dict(self):
+        """Convert to dictionary"""
+        return {
+            column.name: getattr(self, column.name)
+            for column in self.__table__.columns
+        }
+
+    def update_from_dict(self, data: dict):
+        """Update model from dictionary"""
+        for key, value in data.items():
+            if hasattr(self, key) and key != 'id':
+                setattr(self, key, value)
+        return self
